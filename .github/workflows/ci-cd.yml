@@ -1,0 +1,185 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+jobs:
+  lint:
+    name: Preverjanje kode
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prevzem kode
+        uses: actions/checkout@v4
+
+      - name: Nastavitev Node.js in npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+
+      - name: Lint backend
+        working-directory: backend
+        run: |
+          npm ci
+          npm run lint
+  build:
+    name: Gradnja
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prevzem kode
+        uses: actions/checkout@v4
+
+      - name: Nastavitev Node.js in npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: Namestitev frontend odvisnosti
+        working-directory: frontend
+        run: npm ci
+
+      - name: Gradnja frontenda
+        working-directory: frontend
+        run: npm run build
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+
+      - name: Shrani frontend artefakt
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist/
+          if-no-files-found: error
+
+      - name: Namestitev backend odvisnosti
+        working-directory: backend
+        run: npm ci
+        env:
+          DATABASE_URL: postgresql://zalivaj:zalivaj@localhost:5432/zalivaj?schema=public
+
+      - name: Generiranje Prisma Clienta
+        working-directory: backend
+        run: npx prisma generate
+        env:
+          DATABASE_URL: postgresql://zalivaj:zalivaj@localhost:5432/zalivaj?schema=public
+
+      - name: Gradnja backend Docker slike
+        run: docker build --platform linux/amd64 --file backend/Dockerfile --tag zalivaj-backend:${{ github.sha }} backend
+
+      - name: Izvoz backend slike
+        run: docker save zalivaj-backend:${{ github.sha }} --output backend-image.tar
+
+      - name: Shrani backend artefakt
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-image
+          path: backend-image.tar
+          if-no-files-found: error
+  test:
+    name: Testi
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prevzem kode
+        uses: actions/checkout@v4
+
+      - name: Nastavitev Node.js in npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: Testi frontenda in coverage
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+
+      - name: Testi backenda in coverage
+        working-directory: backend
+        run: |
+          npm ci
+          npm test
+
+      - name: Shrani coverage poročili
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            frontend/coverage/
+            backend/coverage/
+          if-no-files-found: error   
+  deploy:
+    name: Objavi backend sliko
+    runs-on: ubuntu-latest
+    needs: [lint, build, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+      deployments: write
+    steps:
+      - name: Prenos backend artefakta
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-image
+
+      - name: Naloži Docker sliko
+        run: docker load --input backend-image.tar
+
+      - name: Prijava v GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Objavi Docker sliko
+        run: |
+          OWNER_LC="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          docker tag "zalivaj-backend:${GITHUB_SHA}" "ghcr.io/${OWNER_LC}/zalivaj-backend:${GITHUB_SHA}"
+          docker push "ghcr.io/${OWNER_LC}/zalivaj-backend:${GITHUB_SHA}"
+
+      - name: Sproži namestitev backenda na Render
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          OWNER_LC="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_URL="ghcr.io/${OWNER_LC}/zalivaj-backend:${GITHUB_SHA}"
+          curl --fail-with-body --get "$RENDER_DEPLOY_HOOK" \
+            --data-urlencode "imgURL=${IMAGE_URL}"
+
+      - name: Prenos frontend artefakta
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist
+
+      - name: Objava frontenda na Cloudflare Pages
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy frontend-dist --project-name=zalivaj-frontend --branch=main
+          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
